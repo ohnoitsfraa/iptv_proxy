@@ -44,6 +44,9 @@ _LOGGER = logging.getLogger(__name__)
 KEY_REFRESH_TOKEN_ID = "hass_refresh_token_id"
 SEGMENT_SIGN_TTL = timedelta(minutes=15)
 HEADERS = {"User-Agent": USER_AGENT}
+# A live channel's entry URL redirects to a per-session playlist; re-requesting the entry URL starts a new
+# session at segment 0, so player refreshes must go to the remembered session URL instead.
+LIVE_SESSION_TTL = 60  # seconds without a refresh after which a new session is started
 EPG_TTL = {False: 300, True: 900}  # short (now/next) vs full-day guide, seconds
 EPG_MAX_IDS = 80
 SEARCH_MAX_IDS = 120
@@ -85,6 +88,7 @@ class _State:
         self.domain = base_domain(urlsplit(self.host).hostname or "")
         self.allowed_hosts: set[str] = {(urlsplit(self.host).hostname or "").lower()}
         self.epg_cache: dict[tuple[str, bool], tuple[float, list]] = {}
+        self.live_sessions: dict[str, tuple[str, float]] = {}  # stream id -> (session playlist URL, last use)
         self.epg_sem = asyncio.Semaphore(6)
         self.catalog: tuple[float, list[dict]] | None = None
         self.catalog_lock = asyncio.Lock()
@@ -395,7 +399,7 @@ class _BaseView(HomeAssistantView):
     def state(self) -> _State | None:
         return self.hass.data.get(DOMAIN)
 
-    async def _playlist(self, request: web.Request, url: str) -> web.StreamResponse:
+    async def _playlist(self, request: web.Request, url: str, live_id: str | None = None) -> web.StreamResponse:
         state = self.state
         session = async_get_clientsession(self.hass)
         try:
@@ -409,6 +413,8 @@ class _BaseView(HomeAssistantView):
         if not text.lstrip().startswith("#EXTM3U"):
             return web.Response(status=502, text="upstream did not return a playlist")
 
+        if live_id is not None:
+            state.live_sessions[live_id] = (final_url, time.time())
         final_host = (urlsplit(final_url).hostname or "").lower()
         if final_host:
             state.allowed_hosts.add(final_host)
@@ -497,8 +503,14 @@ class LiveView(_BaseView):
             return web.Response(status=503, text="iptv_proxy not configured")
         if not stream_id.isdigit():
             return web.Response(status=404)
+        session = state.live_sessions.get(stream_id)
+        if session is not None and time.time() - session[1] <= LIVE_SESSION_TTL:
+            resp = await self._playlist(request, session[0], stream_id)
+            if resp.status == 200:
+                return resp
+            state.live_sessions.pop(stream_id, None)  # session expired upstream: start a new one
         url = f"{state.host}/live/{state.username}/{state.password}/{stream_id}.m3u8"
-        return await self._playlist(request, url)
+        return await self._playlist(request, url, stream_id)
 
 
 class PlaylistView(_BaseView):
